@@ -183,7 +183,75 @@ app.get('/api/medicos', async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+app.post('/api/medicos', async (req, res) => {
+  const conn = await pool.getConnection();
+  try {
+    const {
+      dni,
+      nombres,
+      apellidos,
+      telefono,
+      correo,
+      numeroColegiatura,
+      especialidad,
+      idSede,
+      idConsultorio
+    } = req.body;
 
+    await conn.beginTransaction();
+
+    const [personaRes] = await conn.query(
+      `INSERT INTO Persona (dni, nombres, apellidos, fechaNacimiento, telefono, correo, direccion)
+       VALUES (?, ?, ?, '1985-01-01', ?, ?, 'Lima')`,
+      [dni, nombres, apellidos, telefono || null, correo || null]
+    );
+    const idPersona = personaRes.insertId;
+
+    const codigoPersonal = `MED-${String(idPersona).padStart(4, '0')}`;
+    await conn.query(
+      `INSERT INTO PersonalClinica (idPersona, codigoPersonal, cargo, estadoLaboral)
+       VALUES (?, ?, ?, 'ACTIVO')`,
+      [idPersona, codigoPersonal, `Médico ${especialidad}`]
+    );
+
+    let consultorioFinal = idConsultorio || null;
+    if (!consultorioFinal && idSede) {
+      const [consEsp] = await conn.query(
+        `SELECT idConsultorio FROM Consultorio WHERE idSede = ? AND LOWER(especialidadAsignada) = LOWER(?) LIMIT 1`,
+        [Number(idSede), especialidad]
+      );
+      if (consEsp.length > 0) {
+        consultorioFinal = consEsp[0].idConsultorio;
+      } else {
+        const [consSede] = await conn.query(
+          `SELECT idConsultorio FROM Consultorio WHERE idSede = ? LIMIT 1`,
+          [Number(idSede)]
+        );
+        if (consSede.length > 0) consultorioFinal = consSede[0].idConsultorio;
+      }
+    }
+
+    await conn.query(
+      `INSERT INTO Medico (idPersona, numeroColegiatura, especialidad, idConsultorio, estadoDisponibilidad)
+       VALUES (?, ?, ?, ?, 'DISPONIBLE')`,
+      [idPersona, numeroColegiatura, especialidad, consultorioFinal]
+    );
+
+    await conn.commit();
+    res.status(201).json({
+      idMedico: idPersona,
+      nombreCompleto: `${nombres} ${apellidos}`,
+      numeroColegiatura,
+      especialidad,
+      idConsultorio: consultorioFinal
+    });
+  } catch (err) {
+    await conn.rollback();
+    res.status(500).json({ error: err.message });
+  } finally {
+    conn.release();
+  }
+});
 app.get('/api/disponibilidad', async (req, res) => {
   try {
     const { idMedico, especialidad, idSede, fecha } = req.query;
