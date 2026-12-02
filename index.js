@@ -177,14 +177,14 @@ app.get('/api/medicos', async (req, res) => {
              m.numeroColegiatura,
              m.especialidad,
              m.estadoDisponibilidad,
-             MIN(COALESCE(ms.idSede, c.idSede)) AS idSede,
-             GROUP_CONCAT(DISTINCT s.idSede ORDER BY s.idSede) AS sedesIds,
+             ${idSede ? `${Number(idSede)} AS idSede,` : 'MIN(COALESCE(ms.idSede, c.idSede)) AS idSede,'}
+             GROUP_CONCAT(DISTINCT COALESCE(ms.idSede, c.idSede) ORDER BY COALESCE(ms.idSede, c.idSede)) AS sedesIds,
              GROUP_CONCAT(DISTINCT s.nombre ORDER BY s.idSede SEPARATOR ' / ') AS nombreSede
       FROM Medico m
       INNER JOIN Persona pe ON m.idPersona = pe.idPersona
       INNER JOIN PersonalClinica pc ON m.idPersona = pc.idPersona
       LEFT JOIN UsuarioSistema u ON m.idPersona = u.idPersona
-      LEFT JOIN MedicoSede ms ON m.idPersona = ms.idMedico AND ms.estado = 'ACTIVO'
+      LEFT JOIN MedicoSede ms ON m.idPersona = ms.idMedico AND (ms.estado = 'ACTIVO' OR ms.estado IS NULL)
       LEFT JOIN Consultorio c ON m.idConsultorio = c.idConsultorio
       LEFT JOIN SedeClinica s ON COALESCE(ms.idSede, c.idSede) = s.idSede
       WHERE pc.estadoLaboral = 'ACTIVO'
@@ -197,8 +197,8 @@ app.get('/api/medicos', async (req, res) => {
     }
 
     if (idSede) {
-      sql += ` AND COALESCE(ms.idSede, c.idSede) = ?`;
-      params.push(Number(idSede));
+      sql += ` AND (ms.idSede = ? OR c.idSede = ?)`;
+      params.push(Number(idSede), Number(idSede));
     }
 
     sql += ` GROUP BY m.idPersona ORDER BY pe.apellidos, pe.nombres`;
@@ -499,6 +499,21 @@ app.post('/api/citas', async (req, res) => {
       [idDisponibilidad]
     );
 
+    const [infoCita] = await conn.query(
+      `SELECT sm.nombre AS servicio, DATE_FORMAT(dh.fecha, '%Y-%m-%d') AS fecha, TIME_FORMAT(dh.horaInicio, '%H:%i') AS hora
+       FROM ServicioMedico sm
+       INNER JOIN DisponibilidadHorario dh ON dh.idDisponibilidad = ?
+       WHERE sm.idServicio = ?`,
+      [idDisponibilidad, idServicio]
+    );
+    const detalle = infoCita.length > 0 ? `${infoCita[0].servicio} (${infoCita[0].fecha} ${infoCita[0].hora})` : numeroCita;
+
+    await conn.query(
+      `INSERT INTO Notificacion (idPersona, idCita, titulo, mensaje, tipo, leida)
+       VALUES (?, ?, 'Cita pendiente de confirmación', ?, 'CITA', 0)`,
+      [idPaciente, resCita.insertId, `Tu cita ${numeroCita} de ${detalle} fue registrada y está pendiente de confirmación.`]
+    );
+
     await conn.commit();
     res.status(201).json({ idCita: resCita.insertId, numeroCita, estado: 'SOLICITADA' });
   } catch (err) {
@@ -528,7 +543,13 @@ app.patch('/api/citas/:id/estado', async (req, res) => {
       }
     }
 
-    const [citas] = await conn.query(`SELECT idDisponibilidad FROM CitaMedica WHERE idCita = ?`, [id]);
+    const [citas] = await conn.query(
+      `SELECT cm.idDisponibilidad, cm.idPaciente, cm.numeroCita, sm.nombre AS servicio
+       FROM CitaMedica cm
+       INNER JOIN ServicioMedico sm ON cm.idServicio = sm.idServicio
+       WHERE cm.idCita = ?`,
+      [id]
+    );
     if (citas.length === 0) {
       await conn.rollback();
       return res.status(404).json({ error: 'Cita no encontrada.' });
@@ -546,6 +567,20 @@ app.patch('/api/citas/:id/estado', async (req, res) => {
       );
     }
 
+    const titulos = {
+      CONFIRMADA: 'Cita confirmada',
+      CANCELADA: 'Cita cancelada',
+      EN_ATENCION: 'Cita en atención',
+      ATENDIDA: 'Cita atendida',
+      FINALIZADA: 'Cita finalizada'
+    };
+    const tituloNotif = titulos[estado] || `Actualización de cita (${estado})`;
+    await conn.query(
+      `INSERT INTO Notificacion (idPersona, idCita, titulo, mensaje, tipo, leida)
+       VALUES (?, ?, ?, ?, 'CITA', 0)`,
+      [citas[0].idPaciente, Number(id), tituloNotif, `Tu cita ${citas[0].numeroCita} (${citas[0].servicio}) ahora está en estado: ${estado}.`]
+    );
+
     await conn.commit();
     res.json({ idCita: Number(id), estado });
   } catch (err) {
@@ -553,6 +588,52 @@ app.patch('/api/citas/:id/estado', async (req, res) => {
     res.status(500).json({ error: err.message });
   } finally {
     conn.release();
+  }
+});
+
+app.get('/api/notificaciones', async (req, res) => {
+  try {
+    const { idPersona, dni } = req.query;
+    let sql = `
+      SELECT n.idNotificacion,
+             n.idPersona,
+             n.idCita,
+             n.titulo,
+             n.mensaje,
+             n.tipo,
+             n.leida,
+             n.fechaCreacion,
+             p.dni,
+             CONCAT(p.nombres, ' ', p.apellidos) AS nombreUsuario
+      FROM Notificacion n
+      INNER JOIN Persona p ON n.idPersona = p.idPersona
+      WHERE 1=1
+    `;
+    const params = [];
+
+    if (idPersona) {
+      sql += ` AND n.idPersona = ?`;
+      params.push(Number(idPersona));
+    } else if (dni) {
+      sql += ` AND p.dni = ?`;
+      params.push(dni);
+    }
+
+    sql += ` ORDER BY n.fechaCreacion DESC, n.idNotificacion DESC`;
+
+    const [rows] = await pool.query(sql, params);
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch('/api/notificaciones/:id/leida', async (req, res) => {
+  try {
+    await pool.query(`UPDATE Notificacion SET leida = 1 WHERE idNotificacion = ?`, [Number(req.params.id)]);
+    res.json({ ok: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
 });
 
