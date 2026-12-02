@@ -173,21 +173,20 @@ app.get('/api/medicos', async (req, res) => {
              CONCAT(pe.nombres, ' ', pe.apellidos) AS nombreCompleto,
              pe.telefono,
              pe.correo,
-             u.nombreUsuario,
+             MAX(u.nombreUsuario) AS nombreUsuario,
              m.numeroColegiatura,
              m.especialidad,
-             m.idConsultorio,
              m.estadoDisponibilidad,
-             c.numeroConsultorio,
-             c.piso,
-             c.idSede,
-             s.nombre AS nombreSede
+             MIN(COALESCE(ms.idSede, c.idSede)) AS idSede,
+             GROUP_CONCAT(DISTINCT s.idSede ORDER BY s.idSede) AS sedesIds,
+             GROUP_CONCAT(DISTINCT s.nombre ORDER BY s.idSede SEPARATOR ' / ') AS nombreSede
       FROM Medico m
       INNER JOIN Persona pe ON m.idPersona = pe.idPersona
       INNER JOIN PersonalClinica pc ON m.idPersona = pc.idPersona
       LEFT JOIN UsuarioSistema u ON m.idPersona = u.idPersona
+      LEFT JOIN MedicoSede ms ON m.idPersona = ms.idMedico AND ms.estado = 'ACTIVO'
       LEFT JOIN Consultorio c ON m.idConsultorio = c.idConsultorio
-      LEFT JOIN SedeClinica s ON c.idSede = s.idSede
+      LEFT JOIN SedeClinica s ON COALESCE(ms.idSede, c.idSede) = s.idSede
       WHERE pc.estadoLaboral = 'ACTIVO'
     `;
     const params = [];
@@ -198,11 +197,11 @@ app.get('/api/medicos', async (req, res) => {
     }
 
     if (idSede) {
-      sql += ` AND c.idSede = ?`;
+      sql += ` AND COALESCE(ms.idSede, c.idSede) = ?`;
       params.push(Number(idSede));
     }
 
-    sql += ` ORDER BY pe.apellidos, pe.nombres`;
+    sql += ` GROUP BY m.idPersona ORDER BY pe.apellidos, pe.nombres`;
 
     const [rows] = await pool.query(sql, params);
     res.json(rows);
@@ -223,9 +222,13 @@ app.post('/api/medicos', async (req, res) => {
       contrasena,
       numeroColegiatura,
       especialidad,
-      idSede,
-      idConsultorio
+      idSede
     } = req.body;
+
+    if (!idSede) {
+      conn.release();
+      return res.status(400).json({ error: 'Debes seleccionar una sede para el médico.' });
+    }
 
     await conn.beginTransaction();
 
@@ -243,27 +246,16 @@ app.post('/api/medicos', async (req, res) => {
       [idPersona, codigoPersonal, `Médico ${especialidad}`]
     );
 
-    let consultorioFinal = idConsultorio || null;
-    if (!consultorioFinal && idSede) {
-      const [consEsp] = await conn.query(
-        `SELECT idConsultorio FROM Consultorio WHERE idSede = ? AND LOWER(especialidadAsignada) = LOWER(?) LIMIT 1`,
-        [Number(idSede), especialidad]
-      );
-      if (consEsp.length > 0) {
-        consultorioFinal = consEsp[0].idConsultorio;
-      } else {
-        const [consSede] = await conn.query(
-          `SELECT idConsultorio FROM Consultorio WHERE idSede = ? LIMIT 1`,
-          [Number(idSede)]
-        );
-        if (consSede.length > 0) consultorioFinal = consSede[0].idConsultorio;
-      }
-    }
-
     await conn.query(
       `INSERT INTO Medico (idPersona, numeroColegiatura, especialidad, idConsultorio, estadoDisponibilidad)
-       VALUES (?, ?, ?, ?, 'DISPONIBLE')`,
-      [idPersona, numeroColegiatura, especialidad, consultorioFinal]
+       VALUES (?, ?, ?, NULL, 'DISPONIBLE')`,
+      [idPersona, numeroColegiatura, especialidad]
+    );
+
+    await conn.query(
+      `INSERT INTO MedicoSede (idMedico, idSede, estado)
+       VALUES (?, ?, 'ACTIVO')`,
+      [idPersona, Number(idSede)]
     );
 
     const usuarioFinal = correo || dni;
@@ -281,7 +273,7 @@ app.post('/api/medicos', async (req, res) => {
       nombreUsuario: usuarioFinal,
       numeroColegiatura,
       especialidad,
-      idConsultorio: consultorioFinal
+      idSede: Number(idSede)
     });
   } catch (err) {
     await conn.rollback();
@@ -291,27 +283,51 @@ app.post('/api/medicos', async (req, res) => {
   }
 });
 
+app.post('/api/medicos/:id/sedes', async (req, res) => {
+  try {
+    const idMedico = Number(req.params.id);
+    const { idSede } = req.body;
+    if (!idSede) {
+      return res.status(400).json({ error: 'Selecciona una sede válida.' });
+    }
+    const [existe] = await pool.query(
+      `SELECT idMedicoSede, estado FROM MedicoSede WHERE idMedico = ? AND idSede = ?`,
+      [idMedico, Number(idSede)]
+    );
+    if (existe.length > 0 && existe[0].estado === 'ACTIVO') {
+      return res.status(400).json({ error: 'El médico ya pertenece a esta sede.' });
+    }
+    await pool.query(
+      `INSERT INTO MedicoSede (idMedico, idSede, estado)
+       VALUES (?, ?, 'ACTIVO')
+       ON DUPLICATE KEY UPDATE estado = 'ACTIVO'`,
+      [idMedico, Number(idSede)]
+    );
+    res.status(201).json({ ok: true, idMedico, idSede: Number(idSede) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/disponibilidad', async (req, res) => {
   try {
     const { idMedico, especialidad, idSede, fecha } = req.query;
     let sql = `
       SELECT dh.idDisponibilidad,
              dh.idMedico,
-             dh.idConsultorio,
+             COALESCE(dh.idSede, c.idSede) AS idSede,
              dh.fecha,
              dh.horaInicio,
              dh.horaFin,
              dh.estado,
              CONCAT(pe.nombres, ' ', pe.apellidos) AS nombreMedico,
              m.especialidad,
-             c.numeroConsultorio,
-             c.idSede,
              s.nombre AS nombreSede
       FROM DisponibilidadHorario dh
       LEFT JOIN Medico m ON dh.idMedico = m.idPersona
       LEFT JOIN Persona pe ON m.idPersona = pe.idPersona
       LEFT JOIN Consultorio c ON COALESCE(dh.idConsultorio, m.idConsultorio) = c.idConsultorio
-      LEFT JOIN SedeClinica s ON c.idSede = s.idSede
+      LEFT JOIN SedeClinica s ON COALESCE(dh.idSede, c.idSede) = s.idSede
       WHERE dh.estado = 'DISPONIBLE'
         AND dh.fecha >= CURRENT_DATE
     `;
@@ -328,7 +344,7 @@ app.get('/api/disponibilidad', async (req, res) => {
     }
 
     if (idSede) {
-      sql += ` AND c.idSede = ?`;
+      sql += ` AND COALESCE(dh.idSede, c.idSede) = ?`;
       params.push(Number(idSede));
     }
 
@@ -348,16 +364,22 @@ app.get('/api/disponibilidad', async (req, res) => {
 
 app.post('/api/disponibilidad', async (req, res) => {
   try {
-    const { idMedico, idConsultorio, fecha, horaInicio, horaFin, estado } = req.body;
-    let consultorioFinal = idConsultorio || null;
-    if (!consultorioFinal && idMedico) {
-      const [med] = await pool.query('SELECT idConsultorio FROM Medico WHERE idPersona = ?', [idMedico]);
-      if (med.length > 0) consultorioFinal = med[0].idConsultorio;
+    const { idMedico, idSede, fecha, horaInicio, horaFin, estado } = req.body;
+    if (!idMedico || !fecha || !horaInicio || !horaFin) {
+      return res.status(400).json({ error: 'Completa médico, fecha, hora de inicio y hora de fin.' });
+    }
+    let sedeFinal = idSede ? Number(idSede) : null;
+    if (!sedeFinal) {
+      const [ms] = await pool.query(
+        `SELECT idSede FROM MedicoSede WHERE idMedico = ? AND estado = 'ACTIVO' ORDER BY idMedicoSede ASC LIMIT 1`,
+        [Number(idMedico)]
+      );
+      if (ms.length > 0) sedeFinal = ms[0].idSede;
     }
     const [result] = await pool.query(
-      `INSERT INTO DisponibilidadHorario (idMedico, idConsultorio, fecha, horaInicio, horaFin, estado)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      [idMedico, consultorioFinal, fecha, horaInicio, horaFin, estado || 'DISPONIBLE']
+      `INSERT INTO DisponibilidadHorario (idMedico, idSede, idConsultorio, fecha, horaInicio, horaFin, estado)
+       VALUES (?, ?, NULL, ?, ?, ?, ?)`,
+      [Number(idMedico), sedeFinal, fecha, horaInicio, horaFin, estado || 'DISPONIBLE']
     );
     res.status(201).json({ idDisponibilidad: result.insertId, ok: true });
   } catch (err) {
