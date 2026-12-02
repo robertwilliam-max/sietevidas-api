@@ -643,15 +643,15 @@ app.put('/api/historias/:idPaciente', async (req, res) => {
   try {
     await asegurarColumnasHistoria();
     const idPaciente = Number(req.params.idPaciente);
-    const { grupoSanguineo, alergias, antecedentes, observaciones, estado } = req.body;
+    const { grupoSanguineo, alergias, antecedentes, observaciones } = req.body;
 
-    const [existe] = await pool.query('SELECT idHistoria FROM HistoriaClinica WHERE idPaciente = ?', [idPaciente]);
+    const [existe] = await pool.query('SELECT idHistoria, estado FROM HistoriaClinica WHERE idPaciente = ?', [idPaciente]);
     if (existe.length === 0) {
       const codigoHistoria = `HC-${String(idPaciente).padStart(6, '0')}`;
       await pool.query(
         `INSERT INTO HistoriaClinica (codigoHistoria, idPaciente, fechaApertura, grupoSanguineo, alergias, antecedentes, observaciones, estado)
-         VALUES (?, ?, CURRENT_DATE, ?, ?, ?, ?, ?)`,
-        [codigoHistoria, idPaciente, grupoSanguineo || null, alergias || null, antecedentes || null, observaciones || null, estado || 'ACTIVA']
+         VALUES (?, ?, CURRENT_DATE, ?, ?, ?, ?, 'CREADA')`,
+        [codigoHistoria, idPaciente, grupoSanguineo || null, alergias || null, antecedentes || null, observaciones || null]
       );
     } else {
       await pool.query(
@@ -659,10 +659,9 @@ app.put('/api/historias/:idPaciente', async (req, res) => {
          SET grupoSanguineo = ?,
              alergias = ?,
              antecedentes = ?,
-             observaciones = ?,
-             estado = COALESCE(?, estado)
+             observaciones = ?
          WHERE idPaciente = ?`,
-        [grupoSanguineo || null, alergias || null, antecedentes || null, observaciones || null, estado || 'ACTIVA', idPaciente]
+        [grupoSanguineo || null, alergias || null, antecedentes || null, observaciones || null, idPaciente]
       );
     }
     res.json({ ok: true, idPaciente });
