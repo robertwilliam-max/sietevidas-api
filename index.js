@@ -35,13 +35,36 @@ app.post('/api/login', async (req, res) => {
        LIMIT 1`,
       [usuario, usuario, usuario, contrasena]
     );
-    if (rows.length === 0) {
+    if (rows.length > 0) {
+      await pool.query('UPDATE UsuarioSistema SET ultimoAcceso = NOW() WHERE idUsuario = ?', [rows[0].idUsuario]);
+      const user = rows[0];
+      const rol = user.idRol === 2 ? 'RECEPCION' : user.idRol === 3 ? 'MEDICO' : user.idRol === 4 ? 'PACIENTE' : 'ADMIN';
+      return res.json({ ...user, rol });
+    }
+    const [pacRows] = await pool.query(
+      `SELECT pa.idPersona, pa.codigoPaciente, p.dni, p.nombres, p.apellidos, p.correo
+       FROM Paciente pa
+       INNER JOIN Persona p ON pa.idPersona = p.idPersona
+       WHERE (p.dni = ? OR p.correo = ?)
+         AND (p.dni = ? OR pa.codigoPaciente = ?)
+         AND pa.estadoPaciente = 'ACTIVO'
+       LIMIT 1`,
+      [usuario, usuario, contrasena, contrasena]
+    );
+    if (pacRows.length === 0) {
       return res.status(401).json({ error: 'Credenciales inválidas' });
     }
-    await pool.query('UPDATE UsuarioSistema SET ultimoAcceso = NOW() WHERE idUsuario = ?', [rows[0].idUsuario]);
-    const user = rows[0];
-    const rol = user.idRol === 2 ? 'RECEPCION' : user.idRol === 3 ? 'MEDICO' : 'ADMIN';
-    res.json({ ...user, rol });
+    res.json({
+      idUsuario: pacRows[0].idPersona,
+      idPersona: pacRows[0].idPersona,
+      nombreUsuario: pacRows[0].correo || pacRows[0].dni,
+      dni: pacRows[0].dni,
+      nombres: pacRows[0].nombres,
+      apellidos: pacRows[0].apellidos,
+      correo: pacRows[0].correo,
+      codigoPaciente: pacRows[0].codigoPaciente,
+      rol: 'PACIENTE'
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -183,6 +206,7 @@ app.get('/api/medicos', async (req, res) => {
     res.status(500).json({ error: err.message });
   }
 });
+
 app.post('/api/medicos', async (req, res) => {
   const conn = await pool.getConnection();
   try {
@@ -252,6 +276,7 @@ app.post('/api/medicos', async (req, res) => {
     conn.release();
   }
 });
+
 app.get('/api/disponibilidad', async (req, res) => {
   try {
     const { idMedico, especialidad, idSede, fecha } = req.query;
@@ -353,7 +378,8 @@ app.post('/api/pacientes', async (req, res) => {
       correo,
       direccion,
       codigoPaciente,
-      contactoEmergencia
+      contactoEmergencia,
+      contrasena
     } = req.body;
 
     await conn.beginTransaction();
@@ -365,11 +391,12 @@ app.post('/api/pacientes', async (req, res) => {
     );
 
     const idPersona = personaRes.insertId;
+    const codPacFinal = codigoPaciente || `PAC-${dni}`;
 
     await conn.query(
       `INSERT INTO Paciente (idPersona, codigoPaciente, contactoEmergencia, estadoPaciente)
        VALUES (?, ?, ?, 'ACTIVO')`,
-      [idPersona, codigoPaciente, contactoEmergencia || null]
+      [idPersona, codPacFinal, contactoEmergencia || null]
     );
 
     const codigoHistoria = `HC-${String(idPersona).padStart(6, '0')}`;
@@ -379,8 +406,18 @@ app.post('/api/pacientes', async (req, res) => {
       [codigoHistoria, idPersona]
     );
 
+    if (contrasena) {
+      const [roles] = await conn.query(`SELECT idRol FROM Rol ORDER BY idRol DESC LIMIT 1`);
+      const idRolPaciente = roles.length > 0 ? roles[0].idRol : 1;
+      await conn.query(
+        `INSERT IGNORE INTO UsuarioSistema (idPersona, idRol, nombreUsuario, claveHash, intentosFallidos, estado)
+         VALUES (?, ?, ?, ?, 0, 'ACTIVO')`,
+        [idPersona, idRolPaciente, correo || dni, contrasena]
+      );
+    }
+
     await conn.commit();
-    res.status(201).json({ idPersona, codigoPaciente, codigoHistoria });
+    res.status(201).json({ idPersona, codigoPaciente: codPacFinal, codigoHistoria });
   } catch (err) {
     await conn.rollback();
     res.status(500).json({ error: err.message });
