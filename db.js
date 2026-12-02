@@ -2,13 +2,15 @@ const mysql = require('mysql2/promise');
 require('dotenv').config();
 
 const pool = mysql.createPool({
-  host: process.env.DB_HOST || 'f42oxy.h.filess.io',
-  port: Number(process.env.DB_PORT || 61032),
-  user: process.env.DB_USER || 'sietevidas_droveyouam',
-  password: process.env.DB_PASSWORD || 'e66c09558a547a90c13469dc9c888cadcb17fdc9',
-  database: process.env.DB_NAME || 'sietevidas_droveyouam',
+  host: process.env.DB_HOST,
+  port: Number(process.env.DB_PORT || 3306),
+  user: process.env.DB_USER,
+  password: process.env.DB_PASSWORD,
+  database: process.env.DB_NAME,
   waitForConnections: true,
-  connectionLimit: 10,
+  connectionLimit: 3,
+  maxIdle: 2,
+  idleTimeout: 10000,
   queueLimit: 0
 });
 
