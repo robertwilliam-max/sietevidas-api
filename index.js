@@ -18,9 +18,128 @@ app.get('/health', async (req, res) => {
   }
 });
 
+app.get('/api/sedes', async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT idSede, codigoSede, nombre, direccion, telefono, estado
+       FROM SedeClinica
+       WHERE estado = 'OPERATIVA'
+       ORDER BY idSede`
+    );
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get('/api/servicios', async (req, res) => {
   try {
-    const [rows] = await pool.query('SELECT * FROM ServicioMedico');
+    const [rows] = await pool.query(
+      `SELECT idServicio, codigoServicio, nombre, descripcion, precio, estado
+       FROM ServicioMedico
+       WHERE estado = 'DISPONIBLE'
+       ORDER BY idServicio`
+    );
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/medicos', async (req, res) => {
+  try {
+    const { especialidad, idSede } = req.query;
+    let sql = `
+      SELECT m.idPersona AS idMedico,
+             pe.dni,
+             pe.nombres,
+             pe.apellidos,
+             CONCAT(pe.nombres, ' ', pe.apellidos) AS nombreCompleto,
+             m.numeroColegiatura,
+             m.especialidad,
+             m.idConsultorio,
+             m.estadoDisponibilidad,
+             c.numeroConsultorio,
+             c.piso,
+             c.idSede,
+             s.nombre AS nombreSede
+      FROM Medico m
+      INNER JOIN Persona pe ON m.idPersona = pe.idPersona
+      INNER JOIN PersonalClinica pc ON m.idPersona = pc.idPersona
+      LEFT JOIN Consultorio c ON m.idConsultorio = c.idConsultorio
+      LEFT JOIN SedeClinica s ON c.idSede = s.idSede
+      WHERE pc.estadoLaboral = 'ACTIVO'
+    `;
+    const params = [];
+
+    if (especialidad) {
+      sql += ` AND LOWER(m.especialidad) = LOWER(?)`;
+      params.push(especialidad);
+    }
+
+    if (idSede) {
+      sql += ` AND c.idSede = ?`;
+      params.push(Number(idSede));
+    }
+
+    sql += ` ORDER BY pe.apellidos, pe.nombres`;
+
+    const [rows] = await pool.query(sql, params);
+    res.json(rows);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get('/api/disponibilidad', async (req, res) => {
+  try {
+    const { idMedico, especialidad, idSede, fecha } = req.query;
+    let sql = `
+      SELECT dh.idDisponibilidad,
+             dh.idMedico,
+             dh.idConsultorio,
+             dh.fecha,
+             dh.horaInicio,
+             dh.horaFin,
+             dh.estado,
+             CONCAT(pe.nombres, ' ', pe.apellidos) AS nombreMedico,
+             m.especialidad,
+             c.numeroConsultorio,
+             c.idSede,
+             s.nombre AS nombreSede
+      FROM DisponibilidadHorario dh
+      LEFT JOIN Medico m ON dh.idMedico = m.idPersona
+      LEFT JOIN Persona pe ON m.idPersona = pe.idPersona
+      LEFT JOIN Consultorio c ON COALESCE(dh.idConsultorio, m.idConsultorio) = c.idConsultorio
+      LEFT JOIN SedeClinica s ON c.idSede = s.idSede
+      WHERE dh.estado = 'DISPONIBLE'
+        AND dh.fecha >= CURRENT_DATE
+    `;
+    const params = [];
+
+    if (idMedico) {
+      sql += ` AND dh.idMedico = ?`;
+      params.push(Number(idMedico));
+    }
+
+    if (especialidad) {
+      sql += ` AND LOWER(m.especialidad) = LOWER(?)`;
+      params.push(especialidad);
+    }
+
+    if (idSede) {
+      sql += ` AND c.idSede = ?`;
+      params.push(Number(idSede));
+    }
+
+    if (fecha) {
+      sql += ` AND dh.fecha = ?`;
+      params.push(fecha);
+    }
+
+    sql += ` ORDER BY dh.fecha, dh.horaInicio`;
+
+    const [rows] = await pool.query(sql, params);
     res.json(rows);
   } catch (err) {
     res.status(500).json({ error: err.message });
