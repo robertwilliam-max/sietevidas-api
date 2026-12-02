@@ -171,6 +171,9 @@ app.get('/api/medicos', async (req, res) => {
              pe.nombres,
              pe.apellidos,
              CONCAT(pe.nombres, ' ', pe.apellidos) AS nombreCompleto,
+             pe.telefono,
+             pe.correo,
+             u.nombreUsuario,
              m.numeroColegiatura,
              m.especialidad,
              m.idConsultorio,
@@ -182,6 +185,7 @@ app.get('/api/medicos', async (req, res) => {
       FROM Medico m
       INNER JOIN Persona pe ON m.idPersona = pe.idPersona
       INNER JOIN PersonalClinica pc ON m.idPersona = pc.idPersona
+      LEFT JOIN UsuarioSistema u ON m.idPersona = u.idPersona
       LEFT JOIN Consultorio c ON m.idConsultorio = c.idConsultorio
       LEFT JOIN SedeClinica s ON c.idSede = s.idSede
       WHERE pc.estadoLaboral = 'ACTIVO'
@@ -216,6 +220,7 @@ app.post('/api/medicos', async (req, res) => {
       apellidos,
       telefono,
       correo,
+      contrasena,
       numeroColegiatura,
       especialidad,
       idSede,
@@ -261,10 +266,19 @@ app.post('/api/medicos', async (req, res) => {
       [idPersona, numeroColegiatura, especialidad, consultorioFinal]
     );
 
+    const usuarioFinal = correo || dni;
+    const claveFinal = contrasena || 'medico123';
+    await conn.query(
+      `INSERT IGNORE INTO UsuarioSistema (idPersona, idRol, nombreUsuario, claveHash, intentosFallidos, estado)
+       VALUES (?, 3, ?, ?, 0, 'ACTIVO')`,
+      [idPersona, usuarioFinal, claveFinal]
+    );
+
     await conn.commit();
     res.status(201).json({
       idMedico: idPersona,
       nombreCompleto: `${nombres} ${apellidos}`,
+      nombreUsuario: usuarioFinal,
       numeroColegiatura,
       especialidad,
       idConsultorio: consultorioFinal
