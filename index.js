@@ -476,6 +476,126 @@ app.get('/api/citas', async (req, res) => {
   }
 });
 
+app.post('/api/citas', async (req, res) => {
+  const conn = await pool.getConnection();
+  try {
+    const { numeroCita, idPaciente, idServicio, idMedico, idDisponibilidad, canalSolicitud, observacion } = req.body;
+
+    await conn.beginTransaction();
+
+    const [actividades] = await conn.query(
+      `SELECT COUNT(*) AS total FROM CitaMedica
+       WHERE idPaciente = ? AND estado IN ('SOLICITADA', 'CONFIRMADA')`,
+      [idPaciente]
+    );
+    if (actividades[0].total >= 2) {
+      await conn.rollback();
+      return res.status(400).json({ error: 'RN02: Máximo 2 citas pendientes o confirmadas por paciente.' });
+    }
+
+    const [resCita] = await conn.query(
+      `INSERT INTO CitaMedica (numeroCita, idPaciente, idServicio, idMedico, idDisponibilidad, canalSolicitud, estado, observacion)
+       VALUES (?, ?, ?, ?, ?, ?, 'SOLICITADA', ?)`,
+      [numeroCita, idPaciente, idServicio, idMedico || null, idDisponibilidad, canalSolicitud || 'APP_MOVIL', observacion || null]
+    );
+
+    await conn.query(
+      `UPDATE DisponibilidadHorario SET estado = 'RESERVADO' WHERE idDisponibilidad = ?`,
+      [idDisponibilidad]
+    );
+
+    const [infoCita] = await conn.query(
+      `SELECT sm.nombre AS servicio, DATE_FORMAT(dh.fecha, '%Y-%m-%d') AS fecha, TIME_FORMAT(dh.horaInicio, '%H:%i') AS hora
+       FROM ServicioMedico sm
+       INNER JOIN DisponibilidadHorario dh ON dh.idDisponibilidad = ?
+       WHERE sm.idServicio = ?`,
+      [idDisponibilidad, idServicio]
+    );
+    const detalle = infoCita.length > 0 ? `${infoCita[0].servicio} (${infoCita[0].fecha} ${infoCita[0].hora})` : numeroCita;
+
+    await conn.query(
+      `INSERT INTO Notificacion (idPersona, idCita, titulo, mensaje, tipo, leida)
+       VALUES (?, ?, 'Cita pendiente de confirmación', ?, 'CITA', 0)`,
+      [idPaciente, resCita.insertId, `Tu cita ${numeroCita} de ${detalle} fue registrada y está pendiente de confirmación.`]
+    );
+
+    await conn.commit();
+    res.status(201).json({ idCita: resCita.insertId, numeroCita, estado: 'SOLICITADA' });
+  } catch (err) {
+    await conn.rollback();
+    res.status(500).json({ error: err.message });
+  } finally {
+    conn.release();
+  }
+});
+
+app.patch('/api/citas/:id/estado', async (req, res) => {
+  const conn = await pool.getConnection();
+  try {
+    const { id } = req.params;
+    const { estado, motivoCancelacion } = req.body;
+
+    await conn.beginTransaction();
+
+    if (estado === 'EN_ATENCION') {
+      const [pagos] = await conn.query(
+        `SELECT idPago FROM Pago WHERE idCita = ? AND estado = 'COMPLETADO'`,
+        [id]
+      );
+      if (pagos.length === 0) {
+        await conn.rollback();
+        return res.status(400).json({ error: 'RN04: No se puede pasar a EN_ATENCION sin un pago COMPLETADO.' });
+      }
+    }
+
+    const [citas] = await conn.query(
+      `SELECT cm.idDisponibilidad, cm.idPaciente, cm.numeroCita, sm.nombre AS servicio
+       FROM CitaMedica cm
+       INNER JOIN ServicioMedico sm ON cm.idServicio = sm.idServicio
+       WHERE cm.idCita = ?`,
+      [id]
+    );
+    if (citas.length === 0) {
+      await conn.rollback();
+      return res.status(404).json({ error: 'Cita no encontrada.' });
+    }
+
+    await conn.query(
+      `UPDATE CitaMedica SET estado = ?, motivoCancelacion = ? WHERE idCita = ?`,
+      [estado, motivoCancelacion || null, id]
+    );
+
+    if (estado === 'CANCELADA') {
+      await conn.query(
+        `UPDATE DisponibilidadHorario SET estado = 'DISPONIBLE' WHERE idDisponibilidad = ?`,
+        [citas[0].idDisponibilidad]
+      );
+    }
+
+    const titulos = {
+      CONFIRMADA: 'Cita confirmada',
+      CANCELADA: 'Cita cancelada',
+      EN_ATENCION: 'Cita en atención',
+      ATENDIDA: 'Cita atendida',
+      FINALIZADA: 'Cita finalizada'
+    };
+    const tituloNotif = titulos[estado] || `Actualización de cita (${estado})`;
+    await conn.query(
+      `INSERT INTO Notificacion (idPersona, idCita, titulo, mensaje, tipo, leida)
+       VALUES (?, ?, ?, ?, 'CITA', 0)`,
+      [citas[0].idPaciente, Number(id), tituloNotif, `Tu cita ${citas[0].numeroCita} (${citas[0].servicio}) ahora está en estado: ${estado}.`]
+    );
+
+    await conn.commit();
+    res.json({ idCita: Number(id), estado });
+  } catch (err) {
+    await conn.rollback();
+    res.status(500).json({ error: err.message });
+  } finally {
+    conn.release();
+  }
+});
+
 async function asegurarColumnasHistoria() {
   const [cols] = await pool.query(`SHOW COLUMNS FROM HistoriaClinica`);
   const nombres = cols.map(c => c.Field.toLowerCase());
